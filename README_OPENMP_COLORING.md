@@ -222,3 +222,32 @@ change any results:
 This machine is Apple Silicon (arm64), so `-march=native` targets NEON, not
 AVX2. That doesn't matter here since none of this branch's code is SIMD
 specific, only the thread level parallelism, which is portable.
+
+## Follow-up: threading the leapfrog nodal updates
+
+After `compute_Fint`, the next serial work in each leapfrog step was the
+nodal updates in `solve_leapfrog` (`d = d + dt*v`, `a = rmass*f`,
+`v = v + dt*a`) and the `f = 0` at the top of `compute_Fint`. gprof on the
+serial build put `solve_leapfrog`'s own time at about 19% of the run. The
+gather and scatter are already inside the colored parallel region above,
+so they needed no change.
+
+With `-DOPT_OMP` these updates are now explicit loops under
+`!$OMP PARALLEL DO COLLAPSE(2)` (gfortran runs `WORKSHARE` on array syntax
+on a single thread). Each entry gets the same arithmetic as before, so the
+results do not depend on the thread count.
+
+Correctness (2.5D_inplane): `Ux_sem2d.dat`, `Uz_sem2d.dat` and
+`Flt01_sem2d.dat` are byte-identical to the previous OpenMP build at 1 and
+2 threads.
+
+Time split at 2 threads on a 2-vCPU Linux VM (Xeon 2.1 GHz, gfortran 13.3),
+from temporary timers: time loop 21.0 s, of which `solve` 15.7 s
+(`compute_Fint` 11.2 s) and snapshot output (`PLOT_FIELD`, `itd=100`,
+fields `DVS`) 4.9 s. The snapshot share depends mostly on disk speed, so
+treat it as specific to that machine.
+
+Interleaved A/B on the same VM, 2 threads, 3 runs each: time loop median
+22.58 s before, 21.28 s after (about 6%). That VM is noisy (about 1.5 s
+spread between runs), so this is a direction, not a measurement;
+`bench_omp_threads.sh` reruns the comparison on a real multicore machine.
