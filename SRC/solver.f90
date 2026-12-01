@@ -151,21 +151,55 @@ subroutine solve_leapfrog(pb)
   type(problem_type), intent(inout) :: pb
   
   double precision, dimension(:,:), pointer :: d,v_mid,a,f
+#ifdef OPT_OMP
+  double precision, dimension(:,:), pointer :: rmass
+  double precision :: dt
+  integer :: i,k
+#endif
 
   d => pb%fields%displ
   v_mid => pb%fields%veloc
   a => pb%fields%accel
   f => a
-                       
+
+#ifndef OPT_OMP
   d = d + pb%time%dt * v_mid
-   
+#else
+  ! Same nodal updates as the serial path, as explicit loops so OpenMP
+  ! can split them (gfortran runs WORKSHARE on array syntax on one
+  ! thread). Each entry is updated independently with the same
+  ! arithmetic, so results are identical for any thread count.
+  dt = pb%time%dt
+  rmass => pb%rmass
+  !$OMP PARALLEL DO COLLAPSE(2) DEFAULT(NONE) PRIVATE(i,k) SHARED(d,v_mid,dt)
+  do k = 1, size(d,2)
+    do i = 1, size(d,1)
+      d(i,k) = d(i,k) + dt * v_mid(i,k)
+    enddo
+  enddo
+  !$OMP END PARALLEL DO
+#endif
+
   call compute_Fint(f,d,v_mid,pb)
   call SO_add(pb%src, pb%time%time, f)
   call BC_apply(pb%bc,pb%time,pb%fields,f)
 
+#ifndef OPT_OMP
   a = pb%rmass * f
-  v_mid = v_mid + pb%time%dt * a 
-  
+  v_mid = v_mid + pb%time%dt * a
+#else
+  ! f and a are the same array, so a(i,k) is written from f(i,k) before
+  ! v_mid(i,k) reads it, exactly as in the two array statements above.
+  !$OMP PARALLEL DO COLLAPSE(2) DEFAULT(NONE) PRIVATE(i,k) SHARED(a,v_mid,rmass,dt)
+  do k = 1, size(a,2)
+    do i = 1, size(a,1)
+      a(i,k) = rmass(i,k) * a(i,k)
+      v_mid(i,k) = v_mid(i,k) + dt * a(i,k)
+    enddo
+  enddo
+  !$OMP END PARALLEL DO
+#endif
+
 end subroutine solve_leapfrog
 
 
@@ -293,7 +327,7 @@ subroutine compute_Fint(f,d,v,pb)
   integer :: e
 
 #ifdef OPT_OMP
-  integer :: icol, ie
+  integer :: icol, ie, inod, idof
   double precision :: E_ep_total, E_el_total, sg_total(3), sgp_total(3)
 #endif
 
@@ -302,7 +336,18 @@ subroutine compute_Fint(f,d,v,pb)
   call system_clock(prof_c0, prof_cr)
 #endif
 
+#ifndef OPT_OMP
   f = 0d0
+#else
+  ! zero f with the threads too: it is a full nodal array written every call
+  !$OMP PARALLEL DO COLLAPSE(2) DEFAULT(NONE) PRIVATE(inod,idof) SHARED(f)
+  do idof = 1, size(f,2)
+    do inod = 1, size(f,1)
+      f(inod,idof) = 0d0
+    enddo
+  enddo
+  !$OMP END PARALLEL DO
+#endif
   pb%energy%E_el = 0d0
   pb%energy%sg   = 0d0
   pb%energy%sgp  = 0d0
